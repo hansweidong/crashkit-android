@@ -141,6 +141,15 @@ object CrashKit {
         CrashKitRuntime.get()?.setCrashCallback(callback)
     }
 
+    /**
+     * 无需当成崩溃处理的自定义 Throwable（登录态、可恢复网络错误等）。
+     * 返回 true：不落盘、不交给系统 handler。init 前后都可设，传 null 取消。
+     */
+    @JvmStatic
+    fun setUncaughtExceptionFilter(filter: UncaughtExceptionFilter?) {
+        JavaCrashHandler.setFilter(filter)
+    }
+
     @JvmStatic
     fun setAnrListener(listener: AnrListener?) {
         val detector = anrDetector

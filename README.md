@@ -110,6 +110,7 @@ dump 目录按进程隔离：主进程用 `cacheDir/crash`，子进程用 `cache
 | `setTelemetrySink` | **埋点推荐入口**。采集后同步回调一次 `CrashTelemetryPayload`（`wireText` ≤ 9000） |
 | `setReporter` / `TelemetryCrashReporter` | 高级三阶段 META/DUMP/LOGS；埋点不必自己实现 |
 | `setCrashCallback` / `setAnrListener` | 三钩子、ANR 通知 |
+| `setUncaughtExceptionFilter` | 自定义 Throwable 返回 true 则不落盘、不交系统 handler |
 | `setUid` / `setExtInfo` / `setUserLogList` | 写入 META |
 | `setReportEnabled(false)` | 只关上报，不卸 UEH |
 | `retryPending()` | 重投盘上 pending；登录 / token 就绪后由宿主调用，可多次 |
@@ -134,7 +135,7 @@ CrashKit.init(context) {
 // ANR 已随 init 打开。若要采主线程栈：CrashKit.startAnrDetecting(context, 1000L)
 ```
 
-`init` 之后宿主再 `setDefaultUncaughtExceptionHandler` 可以，而且**应该包在 CrashKit 外面**：业务只记日志，再回调 `defaultExceptionHandler`（即 CrashKit）。CrashKit **不再 rewrap 抢最外层**。致命 Java 崩溃对齐 Crashlytics：后台落盘，有 reporter 时当场尝试上报，崩溃线程最多等主线程 3s / 其它线程 4s，再把线程交给安装时记下的系统 `KillApplicationHandler`；没有上一层 handler 时 `System.exit(1)`。宿主不要 `relaunchApp` / `killProcess`。ANR 仍然只采不杀，SIGQUIT 交回系统。
+`init` 之后宿主再 `setDefaultUncaughtExceptionHandler` 可以，而且**应该包在 CrashKit 外面**：业务只记日志，再回调 `defaultExceptionHandler`（即 CrashKit）。CrashKit **不再 rewrap 抢最外层**。无需当成崩溃的自定义 Throwable 用 `CrashKit.setUncaughtExceptionFilter`，返回 true 则不落盘、不交给系统 handler。致命 Java 崩溃对齐 Crashlytics：后台落盘，有 reporter 时当场尝试上报，崩溃线程最多等主线程 3s / 其它线程 4s，再把线程交给安装时记下的系统 `KillApplicationHandler`；没有上一层 handler 时 `System.exit(1)`。宿主不要 `relaunchApp` / `killProcess`。ANR 仍然只采不杀，SIGQUIT 交回系统。
 
 从旧 `CrashReport` 迁过来时，包名改成 `com.yj.crashkit`，其余尽量同名：`CrashKit.init(new CrashKit.CrashReportBuilder()...)`（不用 `.build()`）、`setANRListener` / `startANRDetecting` / `configCrashReport` / `openSignalReport` / `addExtraInfo` / `setAppVersion`。`ILog` 用 `KitLog.ILog`；`ANRDetector.ANRListener` 改成 `AnrListener`（不要建 `ANRDetector` 类，和 `AnrDetector` 文件名冲突）。`CatonChecker.getIns().start(53)` 必须先 `CrashKitLab.enable()`。
 

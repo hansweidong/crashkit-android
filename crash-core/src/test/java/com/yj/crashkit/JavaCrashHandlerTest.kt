@@ -93,4 +93,29 @@ class JavaCrashHandlerTest {
         kit.uncaughtException(Thread.currentThread(), RuntimeException("boom"))
         assertEquals(1, exited.get())
     }
+
+    @Test
+    fun hostFilterIgnoresCustomThrowable() {
+        val steps = CopyOnWriteArrayList<String>()
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> steps += "system" }
+        val kit = JavaCrashHandler.installForTest { _, _ -> steps += "capture" }
+        JavaCrashHandler.setFilter { _, error -> error is IllegalStateException }
+
+        kit.uncaughtException(Thread.currentThread(), IllegalStateException("skip"))
+        assertEquals(emptyList<String>(), steps.toList())
+
+        kit.uncaughtException(Thread.currentThread(), RuntimeException("boom"))
+        assertEquals(listOf("capture", "system"), steps.toList())
+    }
+
+    @Test
+    fun hostFilterExceptionStillTreatsAsCrash() {
+        val steps = CopyOnWriteArrayList<String>()
+        Thread.setDefaultUncaughtExceptionHandler { _, _ -> steps += "system" }
+        val kit = JavaCrashHandler.installForTest { _, _ -> steps += "capture" }
+        JavaCrashHandler.setFilter { _, _ -> throw RuntimeException("filter boom") }
+
+        kit.uncaughtException(Thread.currentThread(), IllegalStateException("x"))
+        assertEquals(listOf("capture", "system"), steps.toList())
+    }
 }

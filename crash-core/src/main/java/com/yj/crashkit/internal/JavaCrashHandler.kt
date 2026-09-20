@@ -1,5 +1,6 @@
 package com.yj.crashkit.internal
 
+import com.yj.crashkit.UncaughtExceptionFilter
 import com.yj.crashkit.util.KitLog
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -14,6 +15,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * 宿主若在 [com.yj.crashkit.CrashKit.init] 之后再装自己的 UEH，应包在外层、
  * 做完业务后回调本 handler；本 handler 始终只转给安装时记下的那一层。
+ *
+ * 无需当成崩溃的自定义 Throwable，用 [setFilter]：返回 true 则不落盘、不转系统 handler。
  */
 class JavaCrashHandler private constructor(
     private val onJavaCrash: (Thread, Throwable) -> Unit,
@@ -30,6 +33,10 @@ class JavaCrashHandler private constructor(
     }
 
     override fun uncaughtException(thread: Thread, ex: Throwable) {
+        if (ignoredByHost(thread, ex)) {
+            KitLog.i(TAG, "ignored by host filter ${ex.javaClass.name}")
+            return
+        }
         if (!handling.compareAndSet(false, true)) {
             KitLog.i(TAG, "skip reentrant UEH")
             return
@@ -42,6 +49,16 @@ class JavaCrashHandler private constructor(
             KitLog.e(TAG, "handleJava", t)
         } finally {
             dispatchOriginal(thread, ex)
+        }
+    }
+
+    private fun ignoredByHost(thread: Thread, ex: Throwable): Boolean {
+        val hostFilter = filter ?: return false
+        return try {
+            hostFilter.shouldIgnore(thread, ex)
+        } catch (t: Throwable) {
+            KitLog.e(TAG, "uncaughtExceptionFilter", t)
+            false
         }
     }
 
@@ -66,6 +83,13 @@ class JavaCrashHandler private constructor(
     companion object {
         private const val TAG = "JavaCrashHandler"
         private var instance: JavaCrashHandler? = null
+        @Volatile
+        private var filter: UncaughtExceptionFilter? = null
+
+        @JvmStatic
+        fun setFilter(hostFilter: UncaughtExceptionFilter?) {
+            filter = hostFilter
+        }
 
         @JvmStatic
         @Synchronized
@@ -95,6 +119,7 @@ class JavaCrashHandler private constructor(
         @Synchronized
         internal fun resetForTest() {
             instance = null
+            filter = null
         }
     }
 }
