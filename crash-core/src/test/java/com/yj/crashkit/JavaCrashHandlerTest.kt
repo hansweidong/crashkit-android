@@ -34,6 +34,28 @@ class JavaCrashHandlerTest {
         assertEquals(listOf("capture", "system"), steps.toList())
     }
 
+    /**
+     * 处理期间（包括交回系统 handler 那一段）线程被标成「在崩溃处理里」，结束后清掉。
+     * ANR 判定靠这个状态，不靠栈里的类名——宿主 R8 混淆或内联后类名靠不住。
+     */
+    @Test
+    fun handlingStateCoversCaptureAndSystemHandler() {
+        val me = Thread.currentThread()
+        val seen = CopyOnWriteArrayList<String>()
+        Thread.setDefaultUncaughtExceptionHandler { t, _ ->
+            seen += "system=" + JavaCrashHandler.isHandlingOn(t)
+        }
+        val kit = JavaCrashHandler.installForTest { t, _ ->
+            seen += "capture=" + JavaCrashHandler.isHandlingOn(t)
+            seen += "anr=" + com.yj.crashkit.anr.AnrJavaDump.inCrashHandler("", t)
+        }
+        assertTrue(!JavaCrashHandler.isHandlingOn(me))
+        kit.uncaughtException(me, RuntimeException("boom"))
+        assertEquals(listOf("capture=true", "anr=true", "system=true"), seen.toList())
+        assertTrue(!JavaCrashHandler.isHandlingOn(me))
+        assertTrue(!JavaCrashHandler.isHandlingOn(Thread()))
+    }
+
     @Test
     fun hostWrapperForwardsWithoutLoop() {
         val reported = AtomicInteger()

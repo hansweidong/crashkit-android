@@ -57,6 +57,20 @@ class OverseasHardeningTest {
         assertNull(AnrJavaDump.busySignature(idle))
     }
 
+    /** 按运行时类名精确匹配帧，混淆后的短类名也不会误中同前缀的类或子包。 */
+    @Test
+    fun crashAwaitFrameMatchesExactClassOnly() {
+        assertTrue(AnrJavaDump.hasFrameOf("  at a.b.c.run(SourceFile:9)", "a.b.c"))
+        assertTrue(AnrJavaDump.hasFrameOf("\tat a.b.c.a(Unknown Source)", "a.b.c"))
+        assertFalse(AnrJavaDump.hasFrameOf("  at a.b.c.d.run(SourceFile:9)", "a.b.c"))
+        assertFalse(AnrJavaDump.hasFrameOf("  at a.b.cd.run(SourceFile:9)", "a.b.c"))
+        assertFalse(AnrJavaDump.hasFrameOf("  at x.a.b.c.run(SourceFile:9)", "a.b.c"))
+        // 运行时名字：单测里没混淆，就是源码全限定名
+        val name = CrashThreadAwait::class.java.name
+        assertTrue(AnrJavaDump.inCrashHandler("  at $name.run(SourceFile:9)", null))
+        assertFalse(AnrJavaDump.inCrashHandler("  at com.example.Foo.run(Foo.kt:1)", null))
+    }
+
     @Test
     fun anrThrottleUsesCooldownAndCap() {
         val cooldown = CrashKitOnlinePolicy.ANR_REPORT_COOLDOWN_MS
@@ -130,6 +144,14 @@ class OverseasHardeningTest {
         assertEquals("com.example", info.processName)
         assertFalse(File(dir, NativeSession.FILE + ".tmp").exists())
         dir.deleteRecursively()
+    }
+
+    @Test
+    fun nativeDumpTimeParsedFromHeader() {
+        val head = "*** CrashKit native dump ***\ntime_ms: 1796042659123\npid: 1 tid: 1\n"
+        assertEquals(1796042659123L, CrashPipeline.parseNativeDumpTimeMs(head))
+        assertNull(CrashPipeline.parseNativeDumpTimeMs("*** CrashKit native dump ***\npid: 1 tid: 1\n"))
+        assertNull(CrashPipeline.parseNativeDumpTimeMs("time_ms: 0\n"))
     }
 
     @Test

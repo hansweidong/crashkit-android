@@ -287,6 +287,11 @@ void write_backtrace(int fd, void* uctx) {
         for (int i = from; i < st.count; i++) {
             write_frame(fd, n++, pcs[i], nullptr);
         }
+        // 越过了信号帧但崩溃帧之后就展开不下去（实测 arm64 上 libart 内部帧常见）：补上 lr，
+        // 它就是调用方的返回地址，和 tombstone 的 #01 对得上
+        if (n == 1 && regs.lr != 0) {
+            write_frame(fd, n, regs.lr, "(lr)");
+        }
         return;
     }
     if (regs.pc != 0) {
@@ -327,7 +332,18 @@ void build_dump_path(char* out, size_t cap, const char* name) {
     snprintf(out, cap, "%s/%s", g_dump_dir, name);
 }
 
+long now_ms(clockid_t clock) {
+    struct timespec ts;
+    if (clock_gettime(clock, &ts) != 0) {
+        return 0;
+    }
+    return static_cast<long>(ts.tv_sec) * 1000L + ts.tv_nsec / 1000000L;
+}
+
 void write_crash_dump(int sig, siginfo_t* info, void* uctx) {
+    // handler 入口时刻：补捡记录的崩溃时间以它为准（文件 mtime 是写完的时刻）
+    long wall_ms = now_ms(CLOCK_REALTIME);
+    long start_mono = now_ms(CLOCK_MONOTONIC);
     char path[kDumpBuf];
     build_dump_path(path, sizeof(path), kNativeCrashDump);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -335,7 +351,9 @@ void write_crash_dump(int sig, siginfo_t* info, void* uctx) {
         return;
     }
     write_str(fd, "*** CrashKit native dump ***\n");
-    write_str(fd, "pid: ");
+    write_str(fd, "time_ms: ");
+    write_dec(fd, wall_ms);
+    write_str(fd, "\npid: ");
     write_dec(fd, getpid());
     write_str(fd, " tid: ");
     write_dec(fd, syscall(__NR_gettid));
@@ -347,7 +365,9 @@ void write_crash_dump(int sig, siginfo_t* info, void* uctx) {
     write_hex(fd, info != nullptr ? reinterpret_cast<unsigned long>(info->si_addr) : 0);
     write_str(fd, "\n");
     write_backtrace(fd, uctx);
-    write_str(fd, "\n");
+    write_str(fd, "elapsed_ms: ");
+    write_dec(fd, now_ms(CLOCK_MONOTONIC) - start_mono);
+    write_str(fd, "\n\n");
     dump_maps(fd);
     close(fd);
 }

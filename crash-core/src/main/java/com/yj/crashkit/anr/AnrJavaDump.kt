@@ -3,6 +3,8 @@ package com.yj.crashkit.anr
 import android.os.Looper
 import android.os.Process
 import com.yj.crashkit.internal.CrashKitRuntime
+import com.yj.crashkit.internal.CrashThreadAwait
+import com.yj.crashkit.internal.JavaCrashHandler
 import com.yj.crashkit.resource.RecordInfo
 import com.yj.crashkit.util.KitLog
 import java.io.File
@@ -45,17 +47,54 @@ internal object AnrJavaDump {
     }
 
     /**
-     * 主线程正卡在 CrashKit 未捕获异常处理的限时等待里（[com.yj.crashkit.internal.CrashThreadAwait]）。
+     * 主线程正卡在 CrashKit 未捕获异常处理里（含 [CrashThreadAwait] 的限时等待）。
      *
      * 这段时间主线程本来就不处理消息，队头必然超期、第一帧也是 `Object.wait`。
      * `1.4.8` 会把它当「主线程在忙」立即上报，线上出现了主线程栈是 CrashKit 自己的 ANR。
      * 崩溃本身已经落盘，ANR 只在 AM 确认 NOT_RESPONDING 时才报。
+     *
+     * 主判据是 [JavaCrashHandler.isHandlingOn] 的运行时状态，不受混淆和内联影响；
+     * 栈里的 [CrashThreadAwait] 帧只是辅助，而且按**运行时**类名匹配——同一进程里抓的栈
+     * 和 `Class.getName()` 用的是同一个（可能已混淆的）名字，不能写死源码里的全限定名。
      */
     fun inCrashHandler(snapshot: String): Boolean {
-        return snapshot.contains(CRASH_AWAIT_FRAME)
+        return inCrashHandler(snapshot, mainThreadOrNull())
     }
 
-    private const val CRASH_AWAIT_FRAME = "com.yj.crashkit.internal.CrashThreadAwait."
+    internal fun inCrashHandler(snapshot: String, mainThread: Thread?): Boolean {
+        if (JavaCrashHandler.isHandlingOn(mainThread)) {
+            return true
+        }
+        return hasFrameOf(snapshot, CRASH_AWAIT_CLASS)
+    }
+
+    /** 栈里有 `at <className>.<method>(` 这一帧；不会误中同前缀的其它类或子包。 */
+    internal fun hasFrameOf(snapshot: String, className: String): Boolean {
+        val prefix = "at $className."
+        for (line in snapshot.lineSequence()) {
+            val text = line.trim()
+            if (!text.startsWith(prefix)) {
+                continue
+            }
+            val rest = text.substring(prefix.length)
+            val paren = rest.indexOf('(')
+            val method = if (paren >= 0) rest.substring(0, paren) else rest
+            if (method.isNotEmpty() && method.indexOf('.') < 0) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private val CRASH_AWAIT_CLASS: String = CrashThreadAwait::class.java.name
+
+    private fun mainThreadOrNull(): Thread? {
+        return try {
+            Looper.getMainLooper()?.thread
+        } catch (_: Throwable) {
+            null
+        }
+    }
     private const val SIGNATURE_FRAMES = 3
 
     /** 主线程在执行业务时取栈顶 [SIGNATURE_FRAMES] 帧当指纹；空闲 / 崩溃等待里返回 null。 */

@@ -122,7 +122,9 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
             return false
         }
         return try {
-            val crashTimeMs = leftover.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+            val crashTimeMs = nativeDumpTimeMs(leftover)
+                ?: leftover.lastModified().takeIf { it > 0L }
+                ?: System.currentTimeMillis()
             val session = NativeSession.read(runtime.dumpDir)
             val crashId = StackTraceFormatter.newCrashId()
             val dump = renameDump(leftover.absolutePath, "$crashId.dmp")
@@ -445,5 +447,28 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
         }
 
         private fun path(file: File?): String = file?.absolutePath ?: ""
+
+        /** native dump 头里的 `time_ms:`（signal handler 入口的墙钟时间）。 */
+        internal fun nativeDumpTimeMs(file: File): Long? {
+            return try {
+                val head = file.inputStream().use { input ->
+                    val buf = ByteArray(256)
+                    val n = input.read(buf)
+                    if (n <= 0) "" else String(buf, 0, n, Charsets.UTF_8)
+                }
+                parseNativeDumpTimeMs(head)
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        internal fun parseNativeDumpTimeMs(head: String): Long? {
+            for (line in head.lineSequence().take(4)) {
+                if (line.startsWith("time_ms: ")) {
+                    return line.substring("time_ms: ".length).trim().toLongOrNull()?.takeIf { it > 0L }
+                }
+            }
+            return null
+        }
     }
 }
