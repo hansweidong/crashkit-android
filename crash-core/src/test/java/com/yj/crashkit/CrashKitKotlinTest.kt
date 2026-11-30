@@ -95,6 +95,22 @@ class CrashKitKotlinTest {
         assertTrue(com.yj.crashkit.anr.AnrJavaDump.isExecutingWork(stuck))
     }
 
+    /** 线上样本：主线程停在 CrashKit 致命崩溃等待里，不能当成业务卡顿立即报 ANR。 */
+    @Test
+    fun crashHandlerAwaitOnMainIsNotAnrWork() {
+        val inHandler = """
+            ----- main "main" state=TIMED_WAITING
+              at java.lang.Object.wait(Native Method)
+              at java.util.concurrent.locks.LockSupport.parkNanos(LockSupport.java:201)
+              at java.util.concurrent.CountDownLatch.await(CountDownLatch.java:249)
+              at com.yj.crashkit.internal.CrashThreadAwait.run(SourceFile:9)
+              at com.yj.crashkit.internal.CrashPipeline.handleJava(SourceFile:45)
+              at java.lang.ThreadGroup.uncaughtException(ThreadGroup.java:1068)
+        """.trimIndent()
+        assertTrue(com.yj.crashkit.anr.AnrJavaDump.inCrashHandler(inHandler))
+        assertTrue(!com.yj.crashkit.anr.AnrJavaDump.isExecutingWork(inHandler))
+    }
+
     @Test
     fun blockedWorkerIsInterestingForAnr() {
         assertTrue(

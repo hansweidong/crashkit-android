@@ -135,7 +135,7 @@ CrashKit.init(context) {
 // ANR 已随 init 打开。若要采主线程栈：CrashKit.startAnrDetecting(context, 1000L)
 ```
 
-`init` 之后宿主再 `setDefaultUncaughtExceptionHandler` 可以，而且**应该包在 CrashKit 外面**：业务只记日志，再回调 `defaultExceptionHandler`（即 CrashKit）。CrashKit **不再 rewrap 抢最外层**。无需当成崩溃的自定义 Throwable 用 `CrashKit.setUncaughtExceptionFilter`，返回 true 则不落盘、不交给系统 handler。致命 Java 崩溃对齐 Crashlytics：后台落盘，有 reporter 时当场尝试上报，崩溃线程最多等主线程 3s / 其它线程 4s，再把线程交给安装时记下的系统 `KillApplicationHandler`；没有上一层 handler 时 `System.exit(1)`。宿主不要 `relaunchApp` / `killProcess`。ANR 仍然只采不杀，SIGQUIT 交回系统。
+`init` 之后宿主再 `setDefaultUncaughtExceptionHandler` 可以，而且**应该包在 CrashKit 外面**：业务只记日志，再回调 `defaultExceptionHandler`（即 CrashKit）。CrashKit **不再 rewrap 抢最外层**。无需当成崩溃的自定义 Throwable 用 `CrashKit.setUncaughtExceptionFilter`，返回 true 则不落盘、不交给系统 handler。致命 Java 崩溃对齐 Crashlytics：后台落盘，有 reporter 时当场尝试上报，崩溃线程最多等主线程 3s / 其它线程 4s，再把线程交给安装时记下的系统 `KillApplicationHandler`；没有上一层 handler 时 `System.exit(1)`。宿主不要 `relaunchApp` / `killProcess`。ANR 仍然只采不杀，SIGQUIT 交回系统。主线程正停在 CrashKit 崩溃等待里时收到的 SIGQUIT 不按「主线程忙 / 队头超期」上报，只在 AM 确认 NOT_RESPONDING 时才报，并在 longMsg 带 `in_crash_handler=true`。`TelemetryCrashReporter` 只对宿主确认成功的 crashId 去重，发送失败后 `retryPending()` 会真正重发。
 
 从旧 `CrashReport` 迁过来时，包名改成 `com.yj.crashkit`，其余尽量同名：`CrashKit.init(new CrashKit.CrashReportBuilder()...)`（不用 `.build()`）、`setANRListener` / `startANRDetecting` / `configCrashReport` / `openSignalReport` / `addExtraInfo` / `setAppVersion`。`ILog` 用 `KitLog.ILog`；`ANRDetector.ANRListener` 改成 `AnrListener`（不要建 `ANRDetector` 类，和 `AnrDetector` 文件名冲突）。`CatonChecker.getIns().start(53)` 必须先 `CrashKitLab.enable()`。
 

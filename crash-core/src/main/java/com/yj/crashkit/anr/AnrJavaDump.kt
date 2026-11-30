@@ -45,6 +45,19 @@ internal object AnrJavaDump {
     }
 
     /**
+     * 主线程正卡在 CrashKit 未捕获异常处理的限时等待里（[com.yj.crashkit.internal.CrashThreadAwait]）。
+     *
+     * 这段时间主线程本来就不处理消息，队头必然超期、第一帧也是 `Object.wait`。
+     * `1.4.8` 会把它当「主线程在忙」立即上报，线上出现了主线程栈是 CrashKit 自己的 ANR。
+     * 崩溃本身已经落盘，ANR 只在 AM 确认 NOT_RESPONDING 时才报。
+     */
+    fun inCrashHandler(snapshot: String): Boolean {
+        return snapshot.contains(CRASH_AWAIT_FRAME)
+    }
+
+    private const val CRASH_AWAIT_FRAME = "com.yj.crashkit.internal.CrashThreadAwait."
+
+    /**
      * 主线程正在执行业务栈，而不是停在 `Looper` 空转。
      *
      * 空闲主线程的 Java 状态经常是 `WAITING`（卡在 `nativePollOnce`），不能拿
@@ -56,6 +69,10 @@ internal object AnrJavaDump {
      * SIGKILL，现场还没落盘。
      */
     fun isExecutingWork(snapshot: String): Boolean {
+        // 主线程停在 CrashKit 自己的致命崩溃等待里，不是业务卡顿，见 [inCrashHandler]
+        if (inCrashHandler(snapshot)) {
+            return false
+        }
         for (line in snapshot.lineSequence()) {
             val text = line.trim()
             if (!text.startsWith("at ")) {

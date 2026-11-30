@@ -120,9 +120,12 @@ class AnrDetector(
         var currentSnapshot = snapshot
         val foreground = ActivityTracker.get().isForeground
 
+        // 主线程在 CrashKit 致命崩溃等待里时，队头超期 / 主线程忙都是崩溃处理本身造成的，
+        // 两条捷径都不认，只等 AM 的 NOT_RESPONDING
         fun queueOverdue(): Boolean {
             val h = currentHead
-            return h != null && AnrMainQueue.isOverdue(h.delayMs, foreground)
+            return h != null && AnrMainQueue.isOverdue(h.delayMs, foreground) &&
+                !AnrJavaDump.inCrashHandler(currentSnapshot)
         }
 
         fun mainBusy(): Boolean = AnrJavaDump.isExecutingWork(currentSnapshot)
@@ -131,6 +134,7 @@ class AnrDetector(
             TAG,
             "snapshot delayMs=${currentHead?.delayMs} fg=$foreground" +
                 " overdue=${queueOverdue()} busy=${mainBusy()}" +
+                " inCrashHandler=${AnrJavaDump.inCrashHandler(currentSnapshot)}" +
                 " ${currentSnapshot.lineSequence().firstOrNull()}",
         )
         if (queueOverdue()) {
@@ -193,6 +197,13 @@ class AnrDetector(
         val longMsg = buildString {
             if (!state?.longMsg.isNullOrEmpty()) {
                 append(state!!.longMsg)
+            }
+            if (AnrJavaDump.inCrashHandler(snapshot)) {
+                // 看板据此把这条 ANR 和同进程的 crashkit_crash 关联，而不是当成独立卡顿
+                if (isNotEmpty()) {
+                    append('\n')
+                }
+                append("in_crash_handler=true")
             }
             if (head != null) {
                 if (isNotEmpty()) {

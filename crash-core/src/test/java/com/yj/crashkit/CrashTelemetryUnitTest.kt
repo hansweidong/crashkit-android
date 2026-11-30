@@ -135,6 +135,75 @@ class CrashTelemetryUnitTest {
         dump.delete()
     }
 
+    /** 首次发送失败后同进程重投必须真的再发，成功后才按重复跳过。 */
+    @Test
+    fun telemetryReporterRetriesAfterFailedSend() {
+        val calls = AtomicInteger()
+        val nextOk = java.util.concurrent.atomic.AtomicBoolean(false)
+        val reporter = TelemetryCrashReporter(
+            CrashTelemetryAckSink { _, _ ->
+                calls.incrementAndGet()
+                nextOk.get()
+            },
+        )
+        val record = CrashRecord("retry-id", CrashType.JAVA_CRASH, "{}", emptyList(), emptyList())
+        val results = ArrayList<Boolean>()
+        reporter.report(record, ReportStage.META) { results.add(it) }
+        nextOk.set(true)
+        reporter.report(record, ReportStage.META) { results.add(it) }
+        reporter.report(record, ReportStage.META) { results.add(it) }
+        assertEquals(listOf(false, true, true), results)
+        assertEquals(2, calls.get())
+    }
+
+    /** sink 抛异常等同失败，不能留下「发送中」状态把后续重投挡住。 */
+    @Test
+    fun telemetryReporterRetriesAfterSinkThrows() {
+        val calls = AtomicInteger()
+        val reporter = TelemetryCrashReporter(
+            CrashTelemetryAckSink { _, _ ->
+                if (calls.incrementAndGet() == 1) {
+                    throw IllegalStateException("boom")
+                }
+                true
+            },
+        )
+        val record = CrashRecord("throw-id", CrashType.JAVA_CRASH, "{}", emptyList(), emptyList())
+        val results = ArrayList<Boolean>()
+        reporter.report(record, ReportStage.META) { results.add(it) }
+        reporter.report(record, ReportStage.META) { results.add(it) }
+        assertEquals(listOf(false, true), results)
+        assertEquals(2, calls.get())
+    }
+
+    /** 同一 id 正在发时并发进来的那次只能回 false（保留 pending），不能冒充成功。 */
+    @Test
+    fun telemetryReporterConcurrentSameIdKeepsPending() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val calls = AtomicInteger()
+        val reporter = TelemetryCrashReporter(
+            CrashTelemetryAckSink { _, _ ->
+                calls.incrementAndGet()
+                entered.countDown()
+                release.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                true
+            },
+        )
+        val record = CrashRecord("busy-id", CrashType.ANR_CRASH, "{}", emptyList(), emptyList())
+        val first = AtomicReference<Boolean>()
+        val t = Thread { reporter.report(record, ReportStage.META) { first.set(it) } }
+        t.start()
+        assertTrue(entered.await(2, java.util.concurrent.TimeUnit.SECONDS))
+        val second = ArrayList<Boolean>()
+        reporter.report(record, ReportStage.META) { second.add(it) }
+        assertEquals(listOf(false), second)
+        release.countDown()
+        t.join(2_000)
+        assertEquals(true, first.get())
+        assertEquals(1, calls.get())
+    }
+
     @Test
     fun configTelemetrySinkInstallsAdapterReporter() {
         val cfg = CrashKitConfig.Builder()

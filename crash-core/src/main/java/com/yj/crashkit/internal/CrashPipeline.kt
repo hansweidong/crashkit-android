@@ -20,7 +20,6 @@ import java.util.concurrent.atomic.AtomicInteger
  * 线上致命 Java 崩溃对齐 Crashlytics：后台落盘并可当场上报，崩溃线程最多等 3s/4s。
  */
 class CrashPipeline(private val runtime: CrashKitRuntime) {
-    private val blocker = CrashBlocker()
     private val once = AtomicBoolean(false)
     private val anrOnce = AtomicBoolean(false)
     private val exitInfoOnce = AtomicBoolean(false)
@@ -237,8 +236,11 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
         val record = CrashRecord(crashId, type, json, dumps, unique(logs, dumps))
         PendingStore.save(runtime.dumpDir, record)
 
+        // 每次现场上报各用一个 blocker：ANR dump 线程和 Java 崩溃线程可能同时在跑，
+        // 共用一个会被对方的 preBlock 清零计数、或被对方的 unblock 提前叫醒。
+        val blocker = CrashBlocker()
         blocker.preBlock(3)
-        emitAll(record, unblock = true)
+        emitAll(record, blocker)
 
         try {
             cb?.afterCrashCallback(crashId, nativeCrash, dumpPath, symbolPath, logPath)
@@ -272,8 +274,9 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
         if (type == CrashType.JAVA_OOM || waitMs <= 0 || !runtime.hasRealReporter()) {
             return
         }
+        val blocker = CrashBlocker()
         blocker.preBlock(3)
-        emitAll(record, unblock = true)
+        emitAll(record, blocker)
         blocker.waitForUnblock(waitMs)
     }
 
@@ -297,26 +300,24 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
      * `1.4.1` 之前 [PendingStore] 只有写没有删也没有重投，`pending/` 是个只写不读的坟场
      * （设备实测积了 11 条），成功的删不掉、失败的也补不回来。
      */
-    private fun emitAll(record: CrashRecord, unblock: Boolean) {
+    private fun emitAll(record: CrashRecord, blocker: CrashBlocker?) {
         // 把生效的 reporter 打出来。宿主排查「没收到通知」时，第一件要确认的就是这里
         // 是不是 NoOpCrashReporter —— 那说明 setTelemetrySink / setReporter 没装上或装晚了。
         KitLog.i(
             TAG,
             "report ${record.crashId} type=${record.type}" +
-                " reporter=${runtime.getReporter().javaClass.simpleName} resend=${!unblock}",
+                " reporter=${runtime.getReporter().javaClass.simpleName} resend=${blocker == null}",
         )
         val remaining = AtomicInteger(3)
         val allOk = AtomicBoolean(true)
-        val onStage = { success: Boolean ->
+        val onStage: (Boolean) -> Unit = { success ->
             if (!success) {
                 allOk.set(false)
             }
             if (remaining.decrementAndGet() == 0 && allOk.get()) {
                 PendingStore.remove(runtime.dumpDir, record.crashId)
             }
-            if (unblock) {
-                blocker.unblock()
-            }
+            blocker?.unblock()
         }
         emit(record, ReportStage.META, onStage)
         emit(record, ReportStage.DUMP, onStage)
@@ -340,7 +341,7 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
      * 把没投递成功的记录再投一遍。宿主在具备鉴权后多次调用（例如登录后）。
      *
      * 只走 reporter / telemetrySink：宿主 [CrashCallback] 三钩子的语义是「此刻正在崩溃」，
-     * 冷启动阶段重放会干扰启动流程。也不碰 [blocker]——那是崩溃现场用来给上报争取时间的，
+     * 冷启动阶段重放会干扰启动流程。也不用 [CrashBlocker]——那是崩溃现场用来给上报争取时间的，
      * 重投没有现场要保。
      */
     fun resendPending() {
@@ -362,7 +363,7 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
             }
             KitLog.i(TAG, "resend pending count=${records.size}")
             for (r in records) {
-                emitAll(r, unblock = false)
+                emitAll(r, blocker = null)
             }
         } finally {
             resendBusy.set(false)
