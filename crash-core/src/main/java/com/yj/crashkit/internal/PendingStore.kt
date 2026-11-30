@@ -75,6 +75,26 @@ object PendingStore {
         return out
     }
 
+    /** pending json 里引用的 dump / log 文件名，目录迁移时用来判断哪些旧文件还要带走。 */
+    internal fun referencedNames(file: File): Set<String> {
+        return try {
+            val json = JSONObject(String(file.readBytes(), Charset.forName("UTF-8")))
+            val out = HashSet<String>()
+            for (key in arrayOf("dumps", "logs")) {
+                val arr = json.optJSONArray(key) ?: continue
+                for (i in 0 until arr.length()) {
+                    val p = arr.optString(i)
+                    if (!p.isNullOrEmpty()) {
+                        out.add(File(p).name)
+                    }
+                }
+            }
+            out
+        } catch (_: Throwable) {
+            emptySet()
+        }
+    }
+
     private fun parse(file: File): CrashRecord? {
         return try {
             val json = JSONObject(String(file.readBytes(), Charset.forName("UTF-8")))
@@ -89,8 +109,8 @@ object PendingStore {
                 id,
                 type,
                 json.optString("meta"),
-                existing(json.optJSONArray("dumps")),
-                existing(json.optJSONArray("logs")),
+                existing(json.optJSONArray("dumps"), file.parentFile?.parentFile),
+                existing(json.optJSONArray("logs"), file.parentFile?.parentFile),
             )
         } catch (t: Throwable) {
             // 解析不了的永远解析不了，别让它一直占着重投的名额
@@ -100,7 +120,11 @@ object PendingStore {
         }
     }
 
-    private fun existing(arr: JSONArray?): List<File> {
+    /**
+     * json 里存的是落盘时的绝对路径。目录迁移（`cache/crash` → `no_backup/crashkit`）后
+     * 旧路径不存在了，按文件名回落到当前 [dumpDir] 再找一次。
+     */
+    private fun existing(arr: JSONArray?, dumpDir: File?): List<File> {
         if (arr == null) {
             return emptyList()
         }
@@ -113,6 +137,13 @@ object PendingStore {
             val f = File(p)
             if (f.exists()) {
                 out.add(f)
+                continue
+            }
+            if (dumpDir != null) {
+                val moved = File(dumpDir, f.name)
+                if (moved.exists()) {
+                    out.add(moved)
+                }
             }
         }
         return out

@@ -32,7 +32,15 @@ internal object MemSnapshot {
         val inBg: Boolean?,
     )
 
-    fun capture(oom: Boolean, nowMs: Long, inBg: Boolean?): Snapshot {
+    /**
+     * [heavy] 为 false 时不读 PSS / native heap：
+     * - `Debug.getPss()` 要解析整份 `/proc/self/smaps`，加载了 WebView / RTC 的进程映射成千上万段，
+     *   低端机上一次几百毫秒到几秒。致命崩溃现场只有 1s（native）/ 3s（Java）预算，
+     *   pending 在它之后才写，超时就整条丢；
+     * - `getNativeHeapAllocatedSize()` 走 mallinfo 要拿分配器的锁，native 崩溃若正好死在 malloc 里会卡死。
+     * RSS / VSS / 线程数来自 `/proc/self/status`，一次 read，照常采。
+     */
+    fun capture(oom: Boolean, nowMs: Long, inBg: Boolean?, heavy: Boolean = !oom): Snapshot {
         val heap = Runtime.getRuntime()
         val used = heap.totalMemory() - heap.freeMemory()
         val alloc = heap.totalMemory()
@@ -42,9 +50,11 @@ internal object MemSnapshot {
         var nativeBytes = -1L
         var fd = -1
         if (!oom) {
+            fd = RecordInfo.fdCount()
+        }
+        if (heavy && !oom) {
             pssKb = readPssKb()
             nativeBytes = readNativeHeapBytes()
-            fd = RecordInfo.fdCount()
         }
         val pssMb = kbToMb(pssKb)
         return Snapshot(

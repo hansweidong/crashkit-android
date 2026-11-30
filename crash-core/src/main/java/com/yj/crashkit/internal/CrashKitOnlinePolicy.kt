@@ -29,6 +29,13 @@ internal object CrashKitOnlinePolicy {
     const val ANR_CHECK_ERROR_COUNT = 40
 
     /**
+     * 两次 ANR 上报的最小间隔，和每进程上限。旧版每进程只报一次：一次误报
+     * （别的 App ANR 时系统顺带给高 CPU 进程发的 SIGQUIT）会把后面真正的 ANR 全挡掉。
+     */
+    const val ANR_REPORT_COOLDOWN_MS = 60_000L
+    const val ANR_MAX_PER_PROCESS = 3
+
+    /**
      * `ApplicationExitInfo` 补报与 SIGQUIT 现场上报的互斥窗口。
      * 同一次 ANR 落在这个窗口内视为重复，只保留先上报的那一份。
      */

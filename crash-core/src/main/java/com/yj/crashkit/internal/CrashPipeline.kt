@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 class CrashPipeline(private val runtime: CrashKitRuntime) {
     private val once = AtomicBoolean(false)
-    private val anrOnce = AtomicBoolean(false)
+    private val anrCount = AtomicInteger(0)
     private val exitInfoOnce = AtomicBoolean(false)
     private val resendBusy = AtomicBoolean(false)
 
@@ -100,6 +100,46 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
         }
     }
 
+    /**
+     * 捡回上次进程遗留的 `native_crash.dmp`。
+     *
+     * signal handler 写完 dump 后只等 Java 侧 1s；Java 侧在 ART 内部崩溃时可能 attach 不上、
+     * 或者低端机上就是来不及，进程被杀后 pending 没写，旧版本这条 native 崩溃就永久丢了。
+     * Java 侧正常走完会把它改名成 `{crashId}.dmp`，所以固定名还在 = 上次没处理完。
+     *
+     * 必须在 [NativeCrashBridge.install] 之前、[NativeSession.write] 之前调。
+     */
+    fun recoverNativeLeftover(): Boolean {
+        val leftover = File(runtime.dumpDir, CrashFiles.NATIVE_CRASH_DUMP)
+        if (!leftover.isFile) {
+            return false
+        }
+        if (leftover.length() <= 0L) {
+            leftover.delete()
+            return false
+        }
+        if (!runtime.gate.isEnabled()) {
+            return false
+        }
+        return try {
+            val crashTimeMs = leftover.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis()
+            val session = NativeSession.read(runtime.dumpDir)
+            val crashId = StackTraceFormatter.newCrashId()
+            val dump = renameDump(leftover.absolutePath, "$crashId.dmp")
+            val meta = MetaJson.buildRecovered(
+                runtime, CrashType.NATIVE_CRASH, crashId, "native crash (recovered)", crashTimeMs, session,
+            )
+            val dumps = ArrayList<File>()
+            addIfExists(dumps, dump)
+            PendingStore.save(runtime.dumpDir, CrashRecord(crashId, CrashType.NATIVE_CRASH, meta, dumps, emptyList()))
+            KitLog.i(TAG, "recovered native leftover $crashId time=$crashTimeMs ver=${session?.appVersion}")
+            true
+        } catch (t: Throwable) {
+            KitLog.e(TAG, "recover native leftover", t)
+            false
+        }
+    }
+
     fun handleCustom(type: CrashType?, throwable: Throwable?) {
         CrashKitExceptionDeduper.mark(throwable)
         handleCustom(type, StackTraceFormatter.fromThrowable(throwable), CrashKitRuntime.myTid())
@@ -127,8 +167,9 @@ class CrashPipeline(private val runtime: CrashKitRuntime) {
         if (!runtime.gate.isEnabled()) {
             return
         }
-        if (!anrOnce.compareAndSet(false, true)) {
-            KitLog.i(TAG, "ANR already reported, skip")
+        // 节流在 [com.yj.crashkit.anr.AnrDetector] 里做（冷却 + 次数），这里只兜一个硬上限
+        if (anrCount.incrementAndGet() > CrashKitOnlinePolicy.ANR_MAX_PER_PROCESS) {
+            KitLog.i(TAG, "ANR per-process cap reached, skip")
             return
         }
         val crashId = StackTraceFormatter.newCrashId()

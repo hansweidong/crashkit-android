@@ -82,6 +82,9 @@ object CrashKit {
             if (app is Application) {
                 ActivityTracker.get().install(app)
             }
+            // 先捡上次遗留的 native dump（要读上一次的 session），再装 handler、再写本次 session
+            p.recoverNativeLeftover()
+            writeSessionAsync(runtime)
             val nativeOk = NativeCrashBridge.install(runtime.dumpDir.absolutePath, p)
             runtime.setCatchNative(nativeOk)
             startAnrDetectorLocked(app)
@@ -294,6 +297,23 @@ object CrashKit {
         anrDetector = detector
         detector.start()
         KitLog.i(TAG, "ANR detecting started")
+    }
+
+    private fun writeSessionAsync(runtime: CrashKitRuntime) {
+        val info = com.yj.crashkit.internal.NativeSession.Info(
+            appVersion = runtime.appVersion,
+            launchTimeMs = runtime.launchTimeMs,
+            processName = runtime.processName,
+            sdkVersion = VERSION,
+        )
+        val dir = runtime.dumpDir
+        val t = Thread({ com.yj.crashkit.internal.NativeSession.write(dir, info) }, "CrashKit-Session")
+        t.isDaemon = true
+        try {
+            t.start()
+        } catch (e: Throwable) {
+            KitLog.e(TAG, "session thread", e)
+        }
     }
 
     /** 重投要读盘、要走 reporter，别占着调用方线程。 */

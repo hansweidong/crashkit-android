@@ -98,7 +98,7 @@ ANR 的 `blockerWaitMs` 是 0（不等待）：ANR 不是 SDK 在杀进程，等
 
 附件：`.dmp` 文本栈、Java/Native 崩溃时 `logcat -t 500`（OOM/ANR 不采 logcat）、OOM 只写计数快照、可选 `/proc`（显式打开 FD/Mem/Thread 时；全线程栈仅 Lab）、userLogList、Activity history（`Main(C:R)-Splash(C:S:R)`，相邻同页生命周期收进括号；埋点从栈顶最多 6 页 / 192 字）。
 
-dump 目录按进程隔离：主进程用 `cacheDir/crash`，子进程用 `cacheDir/crash/{进程段}`（`com.foo.app:push` → `push`）。`native_crash.dmp` / `anr_error.log` / `main_stack.txt` 是固定名，不分目录的话多进程会互相覆盖，`pending/` 也会串。
+dump 目录按进程隔离：主进程用 `noBackupFilesDir/crashkit`，子进程用 `noBackupFilesDir/crashkit/{进程段}`（`com.foo.app:push` → `push`）。`1.4.10` 之前在 `cacheDir/crash`，会被系统存储清理和 Files by Google / Phone Master 一类清理工具清空；升级后首次启动会把旧目录里的 pending、它引用的 dump 和控制文件搬过来，其余旧 dump 删除。`native_crash.dmp` / `anr_error.log` / `main_stack.txt` 是固定名，不分目录的话多进程会互相覆盖，`pending/` 也会串。
 
 ### 线上可开的开关
 
@@ -136,6 +136,10 @@ CrashKit.init(context) {
 ```
 
 `init` 之后宿主再 `setDefaultUncaughtExceptionHandler` 可以，而且**应该包在 CrashKit 外面**：业务只记日志，再回调 `defaultExceptionHandler`（即 CrashKit）。CrashKit **不再 rewrap 抢最外层**。无需当成崩溃的自定义 Throwable 用 `CrashKit.setUncaughtExceptionFilter`，返回 true 则不落盘、不交给系统 handler。致命 Java 崩溃对齐 Crashlytics：后台落盘，有 reporter 时当场尝试上报，崩溃线程最多等主线程 3s / 其它线程 4s，再把线程交给安装时记下的系统 `KillApplicationHandler`；没有上一层 handler 时 `System.exit(1)`。宿主不要 `relaunchApp` / `killProcess`。ANR 仍然只采不杀，SIGQUIT 交回系统。主线程正停在 CrashKit 崩溃等待里时收到的 SIGQUIT 不按「主线程忙 / 队头超期」上报，只在 AM 确认 NOT_RESPONDING 时才报，并在 longMsg 带 `in_crash_handler=true`。`TelemetryCrashReporter` 只对宿主确认成功的 crashId 去重，发送失败后 `retryPending()` 会真正重发。
+
+ANR「主线程忙」要连续两次快照（间隔 500ms）栈顶一致才算，看到别的 App 处于 NOT_RESPONDING 时放弃这条捷径（系统处理别人的 ANR 时会顺带给高 CPU 进程发 SIGQUIT）。上报节流为 60s 冷却、每进程最多 3 次。
+
+Native 崩溃：dump 帧为 tombstone 格式 `#00 pc <相对 load bias 偏移>  libfoo.so (sym+off) (BuildId: …)`，可直接用 `ndk-stack` / `llvm-symbolizer` 对符号表还原；先按 ucontext 的 pc 定位崩溃帧，回溯越不过信号帧（常见于 32 位 ARM）时至少保留 pc / lr。现场不采 PSS / native heap（`smaps` 解析在低端机上太慢），handler 最多等 Java 侧 1s。Java 侧没来得及写 pending 时，下次启动会把遗留的 `native_crash.dmp` 补成一条 `recovered=1` 的记录（版本、进程取上次进程写下的 `session.json`，时间取 dump 文件修改时间）。处理完把信号交回上一层 handler：CPU 故障恢复旧 action 后返回、让指令带原始 siginfo 重新触发；abort 等软件信号直接调用旧 handler。
 
 从旧 `CrashReport` 迁过来时，包名改成 `com.yj.crashkit`，其余尽量同名：`CrashKit.init(new CrashKit.CrashReportBuilder()...)`（不用 `.build()`）、`setANRListener` / `startANRDetecting` / `configCrashReport` / `openSignalReport` / `addExtraInfo` / `setAppVersion`。`ILog` 用 `KitLog.ILog`；`ANRDetector.ANRListener` 改成 `AnrListener`（不要建 `ANRDetector` 类，和 `AnrDetector` 文件名冲突）。`CatonChecker.getIns().start(53)` 必须先 `CrashKitLab.enable()`。
 

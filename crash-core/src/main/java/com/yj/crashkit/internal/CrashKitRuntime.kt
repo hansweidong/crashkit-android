@@ -57,12 +57,18 @@ class CrashKitRuntime private constructor(app: Context, config: CrashKitConfig) 
 
     init {
         // 多进程分目录：固定名的 native_crash.dmp / anr_error.log / main_stack.txt 不再互相覆盖。
-        // 主进程留在原目录，升级后旧的 pending/ 还读得到。
-        val base = config.dumpDir ?: File(app.cacheDir, "crash")
+        // 默认放 no_backup：cache 会被系统和清理工具清掉，见 [DumpDirMigration]。
         val segment = ProcessName.dirSegment(app, app.packageName)
+        val custom = config.dumpDir
+        val base = custom ?: File(app.noBackupFilesDir ?: app.filesDir, "crashkit")
         val dir = if (segment.isEmpty()) base else File(base, segment)
         if (!dir.exists() && !dir.mkdirs()) {
             KitLog.e("CrashKitRuntime", "mkdir dumpDir failed: $dir")
+        }
+        if (custom == null) {
+            val legacyBase = File(app.cacheDir, "crash")
+            val legacy = if (segment.isEmpty()) legacyBase else File(legacyBase, segment)
+            DumpDirMigration.migrate(legacy, dir, subDirsAreOtherProcesses = segment.isEmpty())
         }
         dumpDir = dir
         PendingStore.prune(dir)

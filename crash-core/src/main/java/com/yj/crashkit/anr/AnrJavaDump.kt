@@ -56,6 +56,38 @@ internal object AnrJavaDump {
     }
 
     private const val CRASH_AWAIT_FRAME = "com.yj.crashkit.internal.CrashThreadAwait."
+    private const val SIGNATURE_FRAMES = 3
+
+    /** 主线程在执行业务时取栈顶 [SIGNATURE_FRAMES] 帧当指纹；空闲 / 崩溃等待里返回 null。 */
+    fun busySignature(snapshot: String): String? {
+        if (!isExecutingWork(snapshot)) {
+            return null
+        }
+        val frames = ArrayList<String>(SIGNATURE_FRAMES)
+        for (line in snapshot.lineSequence()) {
+            val text = line.trim()
+            if (text.startsWith("at ")) {
+                frames.add(text)
+                if (frames.size >= SIGNATURE_FRAMES) {
+                    break
+                }
+            }
+        }
+        return if (frames.isEmpty()) null else frames.joinToString("|")
+    }
+
+    /** 两次快照都在忙、且栈顶一致，才算主线程真卡在同一件事上。 */
+    fun sameBusySignature(previous: String?, current: String?): Boolean {
+        return previous != null && current != null && previous == current
+    }
+
+    /** ANR 上报节流：冷却时间 + 每进程上限。[lastMs] 为 0 表示还没报过。 */
+    fun throttleAllows(nowMs: Long, lastMs: Long, count: Int): Boolean {
+        if (count >= com.yj.crashkit.internal.CrashKitOnlinePolicy.ANR_MAX_PER_PROCESS) {
+            return false
+        }
+        return lastMs <= 0L || nowMs - lastMs >= com.yj.crashkit.internal.CrashKitOnlinePolicy.ANR_REPORT_COOLDOWN_MS
+    }
 
     /**
      * 主线程正在执行业务栈，而不是停在 `Looper` 空转。

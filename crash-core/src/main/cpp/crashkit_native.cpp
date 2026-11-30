@@ -15,6 +15,9 @@
 #include <dirent.h>
 #include <semaphore.h>
 #include <sys/syscall.h>
+#include <link.h>
+#include <elf.h>
+#include <ucontext.h>
 
 #define LOG_TAG "CrashKitNative"
 #define ALOG(fmt, ...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, fmt, ##__VA_ARGS__)
@@ -22,8 +25,13 @@
 namespace {
 
 constexpr int kCrashByte = 1;
-constexpr int kWaitSlices = 6;
+// 等 Java 侧落 pending 的上限：20 x 50ms = 1s，Java 做完会提前放行。
+// 300ms 在低端机上不够（旧版还在这里读 smaps 算 PSS），超时后进程被杀、pending 没写；
+// 兜底是下次启动 [CrashPipeline.recoverNativeLeftover] 捡回遗留的 native_crash.dmp。
+constexpr int kWaitSlices = 20;
 constexpr int kWaitNs = 50 * 1000 * 1000;
+constexpr int kMaxFrames = 64;
+constexpr int kSymMax = 96;
 constexpr int kDumpBuf = 768;
 // 必须和 Kotlin 侧 CrashFiles.NATIVE_CRASH_DUMP 一致。
 // 多进程靠 g_dump_dir 分目录隔离，所以这里可以用固定名。
@@ -86,34 +94,213 @@ void write_dec(int fd, long v) {
     }
 }
 
+void write_hex_pad(int fd, uintptr_t v) {
+    char buf[32];
+    int n = sizeof(void*) == 8
+            ? snprintf(buf, sizeof(buf), "%016lx", static_cast<unsigned long>(v))
+            : snprintf(buf, sizeof(buf), "%08lx", static_cast<unsigned long>(v));
+    if (n > 0) {
+        safe_write(fd, buf, static_cast<size_t>(n));
+    }
+}
+
+const char* base_name(const char* path) {
+    if (path == nullptr) {
+        return "";
+    }
+    const char* slash = strrchr(path, '/');
+    return slash != nullptr ? slash + 1 : path;
+}
+
+/**
+ * 从内存里已映射的 ELF 头读出 load bias 和 GNU build-id。
+ * 只读本进程已映射内存，不 malloc、不加锁。build-id 写成 hex 进 [out]。
+ */
+bool elf_info(uintptr_t base, uintptr_t* bias, char* out, size_t cap) {
+    out[0] = 0;
+    *bias = base;
+    if (base == 0) {
+        return false;
+    }
+    auto* eh = reinterpret_cast<const ElfW(Ehdr)*>(base);
+    if (memcmp(eh->e_ident, ELFMAG, SELFMAG) != 0) {
+        return false;
+    }
+    auto* ph = reinterpret_cast<const ElfW(Phdr)*>(base + eh->e_phoff);
+    ElfW(Addr) min_vaddr = static_cast<ElfW(Addr)>(-1);
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type == PT_LOAD && ph[i].p_vaddr < min_vaddr) {
+            min_vaddr = ph[i].p_vaddr;
+        }
+    }
+    if (min_vaddr == static_cast<ElfW(Addr)>(-1)) {
+        min_vaddr = 0;
+    }
+    uintptr_t load_bias = base - min_vaddr;
+    *bias = load_bias;
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_NOTE) {
+            continue;
+        }
+        uintptr_t p = load_bias + ph[i].p_vaddr;
+        uintptr_t limit = p + ph[i].p_memsz;
+        while (p + sizeof(ElfW(Nhdr)) <= limit) {
+            auto* nh = reinterpret_cast<const ElfW(Nhdr)*>(p);
+            uintptr_t name = p + sizeof(ElfW(Nhdr));
+            uintptr_t desc = name + ((nh->n_namesz + 3U) & ~3U);
+            uintptr_t next = desc + ((nh->n_descsz + 3U) & ~3U);
+            if (next > limit || next <= p) {
+                break;
+            }
+            if (nh->n_type == NT_GNU_BUILD_ID && nh->n_namesz == 4 &&
+                memcmp(reinterpret_cast<const void*>(name), "GNU", 4) == 0) {
+                static const char kHex[] = "0123456789abcdef";
+                size_t o = 0;
+                auto* d = reinterpret_cast<const unsigned char*>(desc);
+                for (unsigned j = 0; j < nh->n_descsz && o + 2 < cap; j++) {
+                    out[o++] = kHex[d[j] >> 4];
+                    out[o++] = kHex[d[j] & 0xf];
+                }
+                out[o] = 0;
+                return true;
+            }
+            p = next;
+        }
+    }
+    return false;
+}
+
+/**
+ * tombstone 风格的一帧：`#00 pc <相对地址>  libfoo.so (sym+off) (BuildId: ...)`。
+ * 绝对 PC 在 ASLR 下没法符号化，必须写相对 load bias 的偏移和 build-id。
+ */
+void write_frame(int fd, int index, uintptr_t pc, const char* note) {
+    char idx[8];
+    snprintf(idx, sizeof(idx), "%02d", index);
+    write_str(fd, "  #");
+    write_str(fd, idx);
+    write_str(fd, " pc ");
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (pc != 0 && dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname != nullptr) {
+        uintptr_t bias = 0;
+        char build_id[80];
+        bool has_id = elf_info(reinterpret_cast<uintptr_t>(info.dli_fbase), &bias, build_id, sizeof(build_id));
+        write_hex_pad(fd, pc - bias);
+        write_str(fd, "  ");
+        write_str(fd, base_name(info.dli_fname));
+        if (info.dli_sname != nullptr) {
+            char sym[kSymMax];
+            strncpy(sym, info.dli_sname, sizeof(sym) - 1);
+            sym[sizeof(sym) - 1] = 0;
+            write_str(fd, " (");
+            write_str(fd, sym);
+            write_str(fd, "+");
+            write_dec(fd, static_cast<long>(pc - reinterpret_cast<uintptr_t>(info.dli_saddr)));
+            write_str(fd, ")");
+        }
+        if (has_id) {
+            write_str(fd, " (BuildId: ");
+            write_str(fd, build_id);
+            write_str(fd, ")");
+        }
+    } else {
+        write_hex_pad(fd, pc);
+        write_str(fd, "  <unknown>");
+    }
+    if (note != nullptr) {
+        write_str(fd, " ");
+        write_str(fd, note);
+    }
+    write_str(fd, "\n");
+}
+
 struct UnwindState {
-    int fd;
-    int depth;
+    uintptr_t* pcs;
+    int count;
 };
 
 _Unwind_Reason_Code unwind_cb(struct _Unwind_Context* ctx, void* arg) {
     auto* st = static_cast<UnwindState*>(arg);
-    if (st->depth > 64) {
+    if (st->count >= kMaxFrames) {
         return _URC_END_OF_STACK;
     }
-    uintptr_t pc = _Unwind_GetIP(ctx);
-    Dl_info info;
-    write_str(st->fd, "  #");
-    write_dec(st->fd, st->depth);
-    write_str(st->fd, " pc ");
-    write_hex(st->fd, pc);
-    if (dladdr(reinterpret_cast<void*>(pc), &info) && info.dli_fname != nullptr) {
-        write_str(st->fd, "  ");
-        write_str(st->fd, info.dli_fname);
-        if (info.dli_sname != nullptr) {
-            write_str(st->fd, " (");
-            write_str(st->fd, info.dli_sname);
-            write_str(st->fd, ")");
+    st->pcs[st->count++] = static_cast<uintptr_t>(_Unwind_GetIP(ctx));
+    return _URC_NO_REASON;
+}
+
+struct FaultRegs {
+    uintptr_t pc;
+    uintptr_t lr;
+    uintptr_t sp;
+};
+
+FaultRegs fault_regs(void* uctx) {
+    FaultRegs r{0, 0, 0};
+    if (uctx == nullptr) {
+        return r;
+    }
+    auto* uc = static_cast<ucontext_t*>(uctx);
+#if defined(__aarch64__)
+    r.pc = static_cast<uintptr_t>(uc->uc_mcontext.pc);
+    r.lr = static_cast<uintptr_t>(uc->uc_mcontext.regs[30]);
+    r.sp = static_cast<uintptr_t>(uc->uc_mcontext.sp);
+#elif defined(__arm__)
+    r.pc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+    r.lr = static_cast<uintptr_t>(uc->uc_mcontext.arm_lr);
+    r.sp = static_cast<uintptr_t>(uc->uc_mcontext.arm_sp);
+#else
+    (void) uc;
+#endif
+    return r;
+}
+
+/**
+ * 回溯从 handler 自己的栈帧开始，要越过信号帧才到崩溃点；32 位 ARM 上经常越不过去。
+ * 所以先按 ucontext 的 pc 在回溯结果里找崩溃帧，找到就从那里往下打；
+ * 找不到就只打 ucontext 里的 pc / lr，至少崩溃点本身不丢。
+ */
+void write_backtrace(int fd, void* uctx) {
+    FaultRegs regs = fault_regs(uctx);
+    write_str(fd, "fault: pc ");
+    write_hex(fd, regs.pc);
+    write_str(fd, " lr ");
+    write_hex(fd, regs.lr);
+    write_str(fd, " sp ");
+    write_hex(fd, regs.sp);
+    write_str(fd, "\nbacktrace:\n");
+    uintptr_t pcs[kMaxFrames];
+    UnwindState st{pcs, 0};
+    _Unwind_Backtrace(unwind_cb, &st);
+    int from = -1;
+    if (regs.pc != 0) {
+        for (int i = 0; i < st.count; i++) {
+            // Thumb 下回溯拿到的地址可能带 bit0
+            if ((pcs[i] & ~static_cast<uintptr_t>(1)) == (regs.pc & ~static_cast<uintptr_t>(1))) {
+                from = i;
+                break;
+            }
         }
     }
-    write_str(st->fd, "\n");
-    st->depth++;
-    return _URC_NO_REASON;
+    if (from >= 0) {
+        int n = 0;
+        for (int i = from; i < st.count; i++) {
+            write_frame(fd, n++, pcs[i], nullptr);
+        }
+        return;
+    }
+    if (regs.pc != 0) {
+        write_frame(fd, 0, regs.pc, nullptr);
+        if (regs.lr != 0) {
+            write_frame(fd, 1, regs.lr, "(lr)");
+        }
+        write_str(fd, "  (unwind stopped at signal frame)\n");
+        return;
+    }
+    // 拿不到 ucontext 的架构：退回原始回溯
+    for (int i = 0; i < st.count; i++) {
+        write_frame(fd, i, pcs[i], nullptr);
+    }
 }
 
 void dump_maps(int fd) {
@@ -140,7 +327,7 @@ void build_dump_path(char* out, size_t cap, const char* name) {
     snprintf(out, cap, "%s/%s", g_dump_dir, name);
 }
 
-void write_crash_dump(int sig, siginfo_t* info) {
+void write_crash_dump(int sig, siginfo_t* info, void* uctx) {
     char path[kDumpBuf];
     build_dump_path(path, sizeof(path), kNativeCrashDump);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -158,30 +345,64 @@ void write_crash_dump(int sig, siginfo_t* info) {
     write_dec(fd, info != nullptr ? info->si_code : 0);
     write_str(fd, " faultaddr: ");
     write_hex(fd, info != nullptr ? reinterpret_cast<unsigned long>(info->si_addr) : 0);
-    write_str(fd, "\nbacktrace:\n");
-    UnwindState st{fd, 0};
-    _Unwind_Backtrace(unwind_cb, &st);
+    write_str(fd, "\n");
+    write_backtrace(fd, uctx);
     write_str(fd, "\n");
     dump_maps(fd);
     close(fd);
 }
 
-void restore_and_reraise(int sig) {
+bool is_fault_signal(int sig) {
+    return sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL || sig == SIGTRAP;
+}
+
+/**
+ * 把信号交回装 handler 之前的那一层（debuggerd / WebView / 其它 SDK）。
+ *
+ * 旧实现一律 `raise()`：下一层拿到的是 SI_TKILL，故障地址丢了，tombstone 和
+ * Play Console 看到的都是假现场。现在：
+ * - CPU 产生的故障（si_code > 0）：恢复旧 action 后直接返回，指令重新执行、
+ *   带着原始 siginfo / ucontext 再触发一次；
+ * - 软件发的信号（abort 等）：旧 handler 是函数就原样带 info / uctx 直接调，
+ *   否则 raise，返回后按默认动作处理。
+ */
+void chain_to_previous(int sig, siginfo_t* info, void* uctx) {
+    struct sigaction old;
+    memset(&old, 0, sizeof(old));
+    old.sa_handler = SIG_DFL;
     if (sig > 0 && sig < NSIG && g_old_saved[sig]) {
-        sigaction(sig, &g_old_actions[sig], nullptr);
-    } else {
-        signal(sig, SIG_DFL);
+        old = g_old_actions[sig];
+    }
+    bool old_is_func = (old.sa_flags & SA_SIGINFO)
+                       ? old.sa_sigaction != nullptr
+                       : (old.sa_handler != SIG_DFL && old.sa_handler != SIG_IGN);
+    if (!old_is_func) {
+        // SIG_IGN 时故障指令会无限重入，统一按默认动作收场
+        old.sa_handler = SIG_DFL;
+        old.sa_flags = 0;
+        sigemptyset(&old.sa_mask);
+    }
+    sigaction(sig, &old, nullptr);
+    if (info != nullptr && info->si_code > 0 && is_fault_signal(sig)) {
+        return;
+    }
+    if (old_is_func) {
+        if (old.sa_flags & SA_SIGINFO) {
+            old.sa_sigaction(sig, info, uctx);
+        } else {
+            old.sa_handler(sig);
+        }
+        return;
     }
     raise(sig);
 }
 
 void crash_handler(int sig, siginfo_t* info, void* uctx) {
-    (void) uctx;
     if (g_handled.exchange(1) != 0) {
-        restore_and_reraise(sig);
+        chain_to_previous(sig, info, uctx);
         return;
     }
-    write_crash_dump(sig, info);
+    write_crash_dump(sig, info, uctx);
     char token = kCrashByte;
     if (g_pipe[1] >= 0) {
         safe_write(g_pipe[1], &token, 1);
@@ -192,7 +413,7 @@ void crash_handler(int sig, siginfo_t* info, void* uctx) {
     for (int i = 0; i < kWaitSlices && g_java_done.load() == 0; i++) {
         nanosleep(&ts, nullptr);
     }
-    restore_and_reraise(sig);
+    chain_to_previous(sig, info, uctx);
 }
 
 void install_handler(int sig, void (*fn)(int, siginfo_t*, void*)) {
